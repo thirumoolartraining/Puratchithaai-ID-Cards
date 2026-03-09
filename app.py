@@ -33,6 +33,8 @@ import cloudinary
 import cloudinary.uploader
 import cloudinary.api
 from pymongo import MongoClient, ASCENDING, DESCENDING
+from sqlalchemy import create_engine, Column, Integer, String, Text, func as sa_func
+from sqlalchemy.orm import declarative_base, sessionmaker
 
 try:
     import redis as _redis_lib
@@ -217,25 +219,74 @@ ALLOWED_DATA = {'xlsx', 'xls', 'csv'}
 # Logger already initialized above
 
 # ── MongoDB Setup (Main DB - voter data from XLSX imports, READ-ONLY after import) ──
-# PHASE 2: Configure read preference for read replicas
-from pymongo import ReadPreference
+# ══════════════════════════════════════════════════════════════════
+#  HYBRID DB SETUP
+#  MySQL  (Cloudways) → voters table ONLY
+#  MongoDB (Atlas)    → everything else
+# ══════════════════════════════════════════════════════════════════
 
-mongo_client = MongoClient(
-    config.MONGO_URI,
-    serverSelectionTimeoutMS=5000,
-    maxPoolSize=200,         # SCALABILITY FIX: Increased from 50 to handle more concurrent connections
-    minPoolSize=20,          # SCALABILITY FIX: Increased from 5 for better burst handling
-    maxIdleTimeMS=30000,
-    connectTimeoutMS=10000,
-    socketTimeoutMS=300000,  # 5 min for large bulk imports
-    # PHASE 2: Use secondary preferred for read-heavy operations
-    readPreference='secondaryPreferred',
-    # PHASE 2: Enable retryable reads for better reliability
-    retryReads=True,
-    retryWrites=True,
+# ── MySQL / SQLAlchemy — voters only ─────────────────────────────
+_MYSQL_URL = (
+    f"mysql+pymysql://{config.MYSQL_USER}:{config.MYSQL_PASSWORD}"
+    f"@{config.MYSQL_HOST}:{config.MYSQL_PORT}/{config.MYSQL_DB}?charset=utf8mb4"
 )
-db = mongo_client[config.MONGO_DB_NAME]
-voters_col = db[config.MONGO_VOTERS_COLLECTION]
+engine = create_engine(
+    _MYSQL_URL,
+    pool_size=20,
+    max_overflow=20,
+    pool_recycle=1800,
+    pool_pre_ping=True,
+)
+SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+Base = declarative_base()
+
+class Voter(Base):
+    __tablename__ = 'voters'
+    id              = Column(Integer, primary_key=True, autoincrement=True)
+    epic_no         = Column(String(50), unique=True, nullable=False, index=True)
+    name            = Column(String(255), index=True)
+    assembly        = Column(String(255), index=True)
+    assembly_number = Column(String(50))
+    district        = Column(String(255), index=True)
+    age             = Column(String(10))
+    sex             = Column(String(10))
+    relation_type   = Column(String(50))
+    relation_name   = Column(String(255))
+    mobile          = Column(String(20))
+    booth_address   = Column(Text)
+    polling_station = Column(String(255))
+    part_no         = Column(String(50))
+    lat_long        = Column(String(100))
+    extra_data      = Column(Text)   # JSON string for any dynamic XLSX columns
+
+Base.metadata.create_all(bind=engine)
+logger.info("MySQL (voters) connected & table ensured.")
+
+def _voter_row_to_dict(v: Voter) -> dict:
+    """Convert a Voter ORM row to a plain dict (mirrors old MongoDB doc shape)."""
+    d = {
+        'epic_no':         v.epic_no,
+        'name':            v.name,
+        'assembly':        v.assembly,
+        'assembly_number': v.assembly_number,
+        'district':        v.district,
+        'age':             v.age,
+        'sex':             v.sex,
+        'relation_type':   v.relation_type,
+        'relation_name':   v.relation_name,
+        'mobile':          v.mobile,
+        'booth_address':   v.booth_address,
+        'polling_station': v.polling_station,
+        'part_no':         v.part_no,
+        'lat_long':        v.lat_long,
+    }
+    if v.extra_data:
+        try:
+            import json as _json
+            d.update(_json.loads(v.extra_data))
+        except Exception:
+            pass
+    return {k: val for k, val in d.items() if val is not None}
 
 # ── MongoDB Setup (Generated Voters DB - all card-generation activity) ──
 gen_mongo_client = MongoClient(
@@ -274,26 +325,8 @@ _import_lock = threading.Lock()
 
 # Ensure indexes (graceful - don't crash if Atlas is unreachable)
 try:
-    # 1st MongoDB - voter data only
-    voters_col.create_index('epic_no', unique=True)
-    # Compound indexes for filter & search at scale
-    voters_col.create_index([('assembly', 1), ('district', 1)])
-    voters_col.create_index([('name', 1)])
-    # Text index for fast $text search across multiple fields
-    try:
-        voters_col.create_index(
-            [('name', 'text'), ('epic_no', 'text'), ('assembly', 'text'), ('district', 'text')],
-            name='voters_text_search',
-            default_language='none',
-        )
-    except Exception:
-        pass  # Text index may already exist with different spec
-    logger.info("MongoDB (voters) connected & indexes ensured.")
-except Exception as e:
-    logger.warning(f"MongoDB (voters) index creation skipped: {e}")
+    # MongoDB (generated) — all generation activity indexes
 
-try:
-    # 2nd MongoDB - all generation activity
     stats_col.create_index('epic_no', unique=True)
     stats_col.create_index([('count', 1)])
     stats_col.create_index([('auth_mobile', 1)])  # SCALABILITY FIX: Index for PIN verification
@@ -582,57 +615,121 @@ def _iter_csv_bytes(raw: bytes):
 # ══════════════════════════════════════════════════════════════════
 
 def load_voters_from_db() -> list[dict]:
-    """Return all voters from MongoDB."""
-    return list(voters_col.find({}, {'_id': 0}))
+    """Return all voters from MySQL."""
+    db = SessionLocal()
+    try:
+        return [_voter_row_to_dict(v) for v in db.query(Voter).all()]
+    finally:
+        db.close()
 
 
 def find_voter_by_epic(epic_no: str) -> dict | None:
+    """Look up a single voter by EPIC number from MySQL."""
     epic_no = epic_no.strip().upper()
-    doc = voters_col.find_one({'epic_no': epic_no}, {'_id': 0})
-    return doc
+    db = SessionLocal()
+    try:
+        row = db.query(Voter).filter(Voter.epic_no == epic_no).first()
+        return _voter_row_to_dict(row) if row else None
+    finally:
+        db.close()
+
+
+def _upsert_voter_batch(batch: list[dict], db) -> tuple[int, int]:
+    """Upsert a batch of voter dicts into MySQL. Returns (upserted, updated)."""
+    import json as _json
+    KNOWN = {'epic_no','name','assembly','assembly_number','district','age','sex',
+             'relation_type','relation_name','mobile','booth_address','polling_station',
+             'part_no','lat_long'}
+    upserted = updated = 0
+    for d in batch:
+        extra = {k: v for k, v in d.items() if k not in KNOWN and v}
+        row = db.query(Voter).filter(Voter.epic_no == d['epic_no']).first()
+        if row:
+            for k in KNOWN - {'epic_no'}:
+                if d.get(k) is not None:
+                    setattr(row, k, d[k])
+            row.extra_data = _json.dumps(extra) if extra else None
+            updated += 1
+        else:
+            row = Voter(
+                epic_no=d.get('epic_no'), name=d.get('name'),
+                assembly=d.get('assembly'), assembly_number=d.get('assembly_number'),
+                district=d.get('district'), age=d.get('age'), sex=d.get('sex'),
+                relation_type=d.get('relation_type'), relation_name=d.get('relation_name'),
+                mobile=d.get('mobile'), booth_address=d.get('booth_address'),
+                polling_station=d.get('polling_station'), part_no=d.get('part_no'),
+                lat_long=d.get('lat_long'),
+                extra_data=_json.dumps(extra) if extra else None,
+            )
+            db.add(row)
+            upserted += 1
+    db.commit()
+    return upserted, updated
 
 
 def _stream_upsert(voter_iter, status: dict) -> int:
-    """Stream-upsert voters from an iterator into MongoDB in batches."""
-    from pymongo import UpdateOne
-    total = 0
+    """Stream-upsert voters from an iterator into MySQL in batches."""
     BATCH = 500
     batch = []
-    for v in voter_iter:
-        batch.append(v)
-        status['processed'] += 1
-        if len(batch) >= BATCH:
-            ops = [UpdateOne({'epic_no': d['epic_no']}, {'$set': {k: val for k, val in d.items() if k != '_id'}}, upsert=True) for d in batch]
-            result = voters_col.bulk_write(ops, ordered=False)
-            total += result.upserted_count + result.modified_count
+    total = 0
+    db = SessionLocal()
+    try:
+        for v in voter_iter:
+            batch.append(v)
+            status['processed'] += 1
+            if len(batch) >= BATCH:
+                ups, upd = _upsert_voter_batch(batch, db)
+                total += ups + upd
+                status['inserted'] = total
+                batch = []
+        if batch:
+            ups, upd = _upsert_voter_batch(batch, db)
+            total += ups + upd
             status['inserted'] = total
-            batch = []
-    if batch:
-        ops = [UpdateOne({'epic_no': d['epic_no']}, {'$set': {k: val for k, val in d.items() if k != '_id'}}, upsert=True) for d in batch]
-        result = voters_col.bulk_write(ops, ordered=False)
-        total += result.upserted_count + result.modified_count
-        status['inserted'] = total
+    finally:
+        db.close()
     return total
 
 
 def _stream_replace(voter_iter, status: dict) -> int:
-    """Drop existing voters and stream-insert from iterator in batches."""
-    voters_col.delete_many({})
-    total = 0
-    BATCH = 500
-    batch = []
-    for v in voter_iter:
-        batch.append(v)
-        status['processed'] += 1
-        if len(batch) >= BATCH:
-            voters_col.insert_many(batch, ordered=False)
-            total += len(batch)
+    """Truncate voters table and stream-insert from iterator in batches."""
+    import json as _json
+    KNOWN = {'epic_no','name','assembly','assembly_number','district','age','sex',
+             'relation_type','relation_name','mobile','booth_address','polling_station',
+             'part_no','lat_long'}
+    db = SessionLocal()
+    try:
+        db.query(Voter).delete()
+        db.commit()
+        total = 0
+        BATCH = 500
+        batch_rows = []
+        for v in voter_iter:
+            extra = {k: val for k, val in v.items() if k not in KNOWN and val}
+            batch_rows.append(Voter(
+                epic_no=v.get('epic_no'), name=v.get('name'),
+                assembly=v.get('assembly'), assembly_number=v.get('assembly_number'),
+                district=v.get('district'), age=v.get('age'), sex=v.get('sex'),
+                relation_type=v.get('relation_type'), relation_name=v.get('relation_name'),
+                mobile=v.get('mobile'), booth_address=v.get('booth_address'),
+                polling_station=v.get('polling_station'), part_no=v.get('part_no'),
+                lat_long=v.get('lat_long'),
+                extra_data=_json.dumps(extra) if extra else None,
+            ))
+            status['processed'] += 1
+            if len(batch_rows) >= BATCH:
+                db.bulk_save_objects(batch_rows)
+                db.commit()
+                total += len(batch_rows)
+                status['inserted'] = total
+                batch_rows = []
+        if batch_rows:
+            db.bulk_save_objects(batch_rows)
+            db.commit()
+            total += len(batch_rows)
             status['inserted'] = total
-            batch = []
-    if batch:
-        voters_col.insert_many(batch, ordered=False)
-        total += len(batch)
-        status['inserted'] = total
+    finally:
+        db.close()
     return total
 
 
@@ -873,12 +970,31 @@ def _get_external_stats() -> dict:
 
 
 def _get_cached_dropdowns(collection, cache_key: str) -> tuple[list, list]:
-    """Return (assemblies, districts) from cache or distinct() scan."""
+    """Return (assemblies, districts) from cache or distinct() scan — MongoDB version."""
     cached = _cache_get(cache_key)
     if cached:
         return cached.get('assemblies', []), cached.get('districts', [])
     assemblies = sorted(a for a in collection.distinct('assembly') if a)
     districts = sorted(d for d in collection.distinct('district') if d)
+    _cache_set(cache_key, {'assemblies': assemblies, 'districts': districts}, REDIS_DROPDOWN_TTL)
+    return assemblies, districts
+
+
+def _get_cached_dropdowns_mysql(cache_key: str) -> tuple[list, list]:
+    """Return (assemblies, districts) from cache or MySQL distinct query — voters table."""
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached.get('assemblies', []), cached.get('districts', [])
+    _vdb = SessionLocal()
+    try:
+        assemblies = sorted(
+            r[0] for r in _vdb.query(Voter.assembly).distinct().all() if r[0]
+        )
+        districts = sorted(
+            r[0] for r in _vdb.query(Voter.district).distinct().all() if r[0]
+        )
+    finally:
+        _vdb.close()
     _cache_set(cache_key, {'assemblies': assemblies, 'districts': districts}, REDIS_DROPDOWN_TTL)
     return assemblies, districts
 
@@ -890,8 +1006,12 @@ def get_dashboard_stats():
         return cached
 
     try:
-        # Use estimated_document_count - O(1) via collection metadata (fast at 5.6 Cr)
-        total_voters = voters_col.estimated_document_count()
+        # MySQL count for voters table
+        _vdb = SessionLocal()
+        try:
+            total_voters = _vdb.query(sa_func.count(Voter.id)).scalar() or 0
+        finally:
+            _vdb.close()
 
         # P1: Single aggregation for stats_col (1 query instead of loading ALL docs)
         stats_agg = list(stats_col.aggregate([
@@ -1828,7 +1948,7 @@ def chat_profile():
     voter_doc = None
     epic = gen_doc.get('epic_no', '')
     if epic:
-        voter_doc = voters_col.find_one({'epic_no': epic}, {'_id': 0})
+        voter_doc = find_voter_by_epic(epic)
 
     # Merge: gen_doc fields take priority, but include extra voter_doc fields
     profile = {}
@@ -1857,7 +1977,7 @@ def chat_booth():
         return jsonify({'success': False, 'message': 'Profile not found.'}), 404
 
     epic = gen_doc.get('epic_no', '')
-    voter_doc = voters_col.find_one({'epic_no': epic}, {'_id': 0}) if epic else None
+    voter_doc = find_voter_by_epic(epic) if epic else None
 
     # Merge to get all fields
     merged = {}
@@ -2141,9 +2261,11 @@ def voters_list():
 
     # Only fetch lightweight data for the template shell
     # Actual voter data is loaded via AJAX from /api/voters
-    assemblies, districts = _get_cached_dropdowns(voters_col, REDIS_DROPDOWN_VOTERS_KEY)
+    assemblies, districts = _get_cached_dropdowns_mysql(REDIS_DROPDOWN_VOTERS_KEY)
     try:
-        total = voters_col.estimated_document_count()
+        _vdb = SessionLocal()
+        total = _vdb.query(sa_func.count(Voter.id)).scalar() or 0
+        _vdb.close()
     except Exception:
         total = 0
 
@@ -2193,9 +2315,13 @@ def _run_import_thread(file_path: str, csv_bytes: bytes, ext: str, import_mode: 
             count = _stream_replace(voter_iter, import_status)
             import_status['message'] = f'Data replaced successfully! {count} unique voter records stored.'
         else:
-            existing_count = voters_col.count_documents({})
+            _vdb = SessionLocal()
+            existing_count = _vdb.query(sa_func.count(Voter.id)).scalar() or 0
+            _vdb.close()
             count = _stream_upsert(voter_iter, import_status)
-            new_total = voters_col.count_documents({})
+            _vdb2 = SessionLocal()
+            new_total = _vdb2.query(sa_func.count(Voter.id)).scalar() or 0
+            _vdb2.close()
             new_added = new_total - existing_count
             updated = count - new_added if count > new_added else 0
             import_status['message'] = (
@@ -2276,7 +2402,9 @@ def import_xlsx():
 
     # GET - show current status
     try:
-        voters_count = voters_col.estimated_document_count()
+        _vdb = SessionLocal()
+        voters_count = _vdb.query(sa_func.count(Voter.id)).scalar() or 0
+        _vdb.close()
     except Exception:
         voters_count = 0
     return render_template('admin/import.html', voters_count=voters_count)
@@ -2336,51 +2464,48 @@ def api_voters():
     per_page = request.args.get('per_page', 20, type=int)
     per_page = min(max(per_page, 5), 100)
 
-    # Build MongoDB query - all filtering happens in DB, not Python
-    conditions = []
-    if assembly:
-        conditions.append({'assembly': assembly})
-    if district:
-        conditions.append({'district': district})
-    if search:
-        sf = _build_search_filter(search, ['epic_no', 'name', 'assembly', 'district'])
-        if sf:
-            conditions.append(sf)
-    base_query = _merge_conditions(conditions)
+    # ── MySQL query with filters ──────────────────────────────────
+    _vdb = SessionLocal()
+    try:
+        q = _vdb.query(Voter)
+        if assembly:
+            q = q.filter(Voter.assembly == assembly)
+        if district:
+            q = q.filter(Voter.district == district)
+        if search:
+            like = f"%{search}%"
+            from sqlalchemy import or_
+            q = q.filter(or_(
+                Voter.epic_no.ilike(like),
+                Voter.name.ilike(like),
+                Voter.assembly.ilike(like),
+                Voter.district.ilike(like),
+            ))
 
-    # Server-side count (estimated for unfiltered, count_documents for filtered)
-    if base_query:
-        total = voters_col.count_documents(base_query)
-    else:
-        total = voters_col.estimated_document_count()
+        total = q.count()
 
-    if cursor:
-        # ── P2: Cursor-based pagination (avoids skip at 5.6 Cr scale) ──
-        cursor_filter = _build_cursor_filter(cursor, direction, descending=False)
-        query = _merge_conditions([base_query, cursor_filter]) if cursor_filter else base_query
+        if cursor:
+            cursor_id = int(cursor) if cursor.isdigit() else 0
+            if direction == 'prev':
+                rows = q.filter(Voter.id < cursor_id).order_by(Voter.id.desc()).limit(per_page).all()
+                rows.reverse()
+            else:
+                rows = q.filter(Voter.id > cursor_id).order_by(Voter.id.asc()).limit(per_page).all()
+            next_cursor = str(rows[-1].id) if len(rows) == per_page else None
+            prev_cursor = str(rows[0].id) if rows else None
+        else:
+            total_pages = max(1, (total + per_page - 1) // per_page)
+            page = min(page, total_pages)
+            skip = (page - 1) * per_page
+            rows = q.order_by(Voter.id.asc()).offset(skip).limit(per_page).all()
+            next_cursor = str(rows[-1].id) if len(rows) == per_page else None
+            prev_cursor = None
 
-        sort_dir = ASCENDING
-        if direction == 'prev':
-            sort_dir = DESCENDING
-        voters = list(voters_col.find(query).sort('_id', sort_dir).limit(per_page))
-        if direction == 'prev':
-            voters.reverse()
-
-        next_cursor = str(voters[-1]['_id']) if len(voters) == per_page else None
-        prev_cursor = str(voters[0]['_id']) if voters else None
-        for v in voters:
-            v['_id'] = str(v['_id'])
-    else:
-        # ── Page-based (first load / fallback) ──
-        total_pages = max(1, (total + per_page - 1) // per_page)
-        page = min(page, total_pages)
-        skip = (page - 1) * per_page
-        voters = list(voters_col.find(base_query).sort('_id', ASCENDING).skip(skip).limit(per_page))
-
-        next_cursor = str(voters[-1]['_id']) if len(voters) == per_page else None
-        prev_cursor = None
-        for v in voters:
-            v['_id'] = str(v['_id'])
+        voters = [_voter_row_to_dict(r) for r in rows]
+        for v, r in zip(voters, rows):
+            v['_id'] = str(r.id)
+    finally:
+        _vdb.close()
 
     # Batch-fetch stats for ONLY this page (20 records) instead of ALL stats
     epic_nos = [v['epic_no'] for v in voters if v.get('epic_no')]
